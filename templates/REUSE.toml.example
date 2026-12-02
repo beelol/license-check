@@ -1,0 +1,12 @@
+# Copy to the repository's root as REUSE.toml. The licence and copyright of every file, checked by
+# `reuse lint` (license-check); the licence texts go in LICENSES/. SPDX-PackageName names the
+# project in THIRD_PARTY_NOTICES.md and SPDX-PackageSupplier is the holder of its own files.
+version = 1
+SPDX-PackageName = "<project name>"
+SPDX-PackageSupplier = "<copyright holder>"
+
+[[annotations]]
+path = "**"
+precedence = "override"
+SPDX-FileCopyrightText = "<copyright holder>"
+SPDX-License-Identifier = "MIT OR Apache-2.0"

@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# Third-party licences of everything a repository ships, from standard tools, and a coverage
+# report with every package and file, its licence and a link to its licence text. All that differs
+# between repositories is in their config files, which this script only reads:
+#   Rust   deny.toml (cargo-deny: licences, bans, advisories, sources; its [graph] all-features);
+#          about.toml (cargo-about: the texts, for its targets, or every target when it names none).
+#          Skipped without Cargo.toml and about.toml.
+#   npm    each folder with a .licensee.json ships its production dependencies: licensee checks them
+#          against that file, license-checker-rseidelsohn reads their licence files.
+#   files  REUSE.toml and LICENSES/ (reuse lint): every file in the repository.
+#
+#   license-check generate   write THIRD_PARTY_NOTICES.md and docs/licenses/COVERAGE.md
+#   license-check check      the same, then fail if either file was out of date
+#   ... --keep rust          keep the committed Rust sections (CI without access to a private git
+#                            dependency)
+#   license-check install    install the pinned tools the repository needs (cargo-deny, cargo-about, uv)
+#
+# Run it from inside the repository it checks. Each run also writes its full report, with a row
+# for every file, to target/licenses/COVERAGE.md (LICENSES_RUN_REPORT overrides). The committed
+# report has the per-package tables and a pass or fail for the files, with no file count, so adding
+# or removing a file never makes it stale. Exits 1 when a package or file is missing from the
+# notices, has no licence text or is not allowed, when a gate fails, or (check) when the committed
+# files were out of date.
+set -euo pipefail
+export LC_ALL=C
+
+CARGO_DENY=0.21.0 CARGO_ABOUT=0.9.3 LICENSEE=12.0.2 LICENSE_CHECKER=5.0.1 REUSE=6.3.0 SPDX_LIST=v3.29.0 UV=0.11.19
+NPM_OS=${LICENSES_NPM_OS:-darwin} NPM_CPU=${LICENSES_NPM_CPU:-arm64} # the platform the apps are built on
+NOTICES=THIRD_PARTY_NOTICES.md COVERAGE=docs/licenses/COVERAGE.md LINK=../../THIRD_PARTY_NOTICES.md
+RUN_REPORT=${LICENSES_RUN_REPORT:-target/licenses/COVERAGE.md} # two folders deep, like COVERAGE, so its links work
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) # this checkout, with about.hbs
+
+mode=${1:-} keep=""
+[ "${2:-}" = --keep ] && keep=${3:-}
+case "$mode" in generate | check | install) ;; *) sed -n '2,23p' "$0" >&2; exit 2 ;; esac
+cd "$(git rev-parse --show-toplevel)"
+has_rust() { [ -f Cargo.toml ] && [ -f about.toml ] && [ "$keep" != rust ]; }
+# Each pinned Rust tool as "name version features", and whether the installed one is that version.
+RUST_TOOLS="deny $CARGO_DENY -
+about $CARGO_ABOUT cli"
+pinned() { [ "$(cargo "$1" --version 2>/dev/null | awk '{print $2}')" = "$2" ]; }
+if [ "$mode" = install ]; then
+  if has_rust; then
+    while read -r tool version features; do
+      flags=(); [ "$features" = - ] || flags=(--features "$features")
+      pinned "$tool" "$version" || cargo install "cargo-$tool" --locked --version "$version" "${flags[@]+"${flags[@]}"}"
+    done <<<"$RUST_TOOLS"
+  fi
+  if [ -f REUSE.toml ] && ! command -v uvx >/dev/null; then pipx install "uv==$UV"; fi
+  exit 0
+fi
+work=$(mktemp -d "${TMPDIR:-/tmp}/licenses.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/out" "$work/npm" "$work/spdx"
+
+# Shared by the jq steps: a source's summary row from its expected packages' statuses.
+LIB='
+def summary($name; $s; $gate):
+  ([$s[] | select(. == "missing")] | length) as $m | ([$s[] | select(. == "no text")] | length) as $t
+  | ([$s[] | select(. == "not allowed")] | length) as $n
+  | "| \($name) | \($s | length) | \(($s | length) - $m) | \($m) | \($t) | \($n) | \($gate) | "
+    + (if $m + $t + $n == 0 and ($gate | endswith(" ok")) then "ok" else "**FAIL**" end) + " |";
+def ids: [tostring | scan("[A-Za-z0-9][A-Za-z0-9.+-]*")] - ["AND", "OR", "WITH"];
+def own: (.licenseFile // "") | split("/") | (last // "") | test("^(licen[cs]e|copying|mit-licen[cs]e)"; "i");
+def fence: "~~~~text\n\(gsub("\r"; "") | rtrimstr("\n"))\n~~~~";
+'
+# The committed block between <!-- licenses:NAME --> and <!-- /licenses:NAME --> of a file.
+block() { [ ! -f "$1" ] || sed -n "/^<!-- licenses:$2 -->\$/,/^<!-- \/licenses:$2 -->\$/p" "$1"; }
+wrap() { printf '<!-- licenses:%s -->\n' "$1"; cat; printf '<!-- /licenses:%s -->\n' "$1"; }
+# A jq result {sum, rows} into its summary rows and its table (headed by stdin).
+emit() { jq -r '.sum[]' "$1" >"$2.sum"; { cat; jq -r '.rows[]' "$1"; } | wrap "$3" >"$2.rows"; }
+json() { for f in "$@"; do if [ -f "$f" ]; then jq -Rs --arg k "$(basename "$f" .txt)" '{($k): .}' "$f"; fi; done | jq -s 'add // {}'; }
+
+rust() {
+  local tool version licences=ok gate="cargo-deny ok" features=() targets members member
+  while read -r tool version _; do
+    pinned "$tool" "$version" || { echo "needs cargo-$tool $version: scripts/release/licenses install" >&2; exit 2; }
+  done <<<"$RUST_TOOLS"
+  # The graph deny.toml checks is the one the notices and the expected counts use.
+  [ "$(sed -n -E '/^\[graph\]/,/^\[/s/^all-features *= *(true|false).*/\1/p' deny.toml)" = true ] && features=(--all-features)
+  cargo fetch --locked --quiet
+  cargo deny --format json check licenses 2>"$work/deny.json" || licences=FAIL
+  cargo deny --log-level error check bans sources advisories >&2 || gate="cargo-deny FAIL"
+  cargo about generate --offline --locked "${features[@]+"${features[@]}"}" -o "$work/rust.md" "$HERE/about.hbs"
+  cargo about generate --offline --locked "${features[@]+"${features[@]}"}" --format json -o "$work/about.json"
+  # Gap: cargo-about does not collect NOTICE files, which Apache-2.0 asks to pass on.
+  jq -r '.crates[].package | select(.source) | "\(.name) \(.version) \(.manifest_path)"' "$work/about.json" |
+    while read -r name version manifest; do
+      for file in "$(dirname "$manifest")"/NOTICE*; do
+        if [ -f "$file" ]; then printf '\n### %s %s: %s\n\n~~~~text\n%s\n~~~~\n' "$name" "$version" "${file##*/}" "$(cat "$file")"; fi
+      done
+    done >"$work/rust-notice.md"
+  if [ -s "$work/rust-notice.md" ]; then printf '\n## Rust crates: NOTICE files\n' | cat - "$work/rust-notice.md" >>"$work/rust.md"; fi
+  wrap rust <"$work/rust.md" >"$work/out/1-rust.md"
+  # Expected: the crates of each workspace member for the about.toml targets, from cargo itself.
+  # cargo-about takes every target when about.toml names none, and so does the count.
+  targets=$(sed -n 's/^targets *= *\[\(.*\)\]/\1/p' about.toml | tr -d '" ' | tr ',' '\n' | sed 's/^/--target=/')
+  [ -n "$targets" ] || targets=--target=all
+  members=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[].name' | sort)
+  for member in $members; do
+    # shellcheck disable=SC2086 # one --target= word per target
+    cargo tree --locked -p "$member" -e normal,build $targets "${features[@]+"${features[@]}"}" --prefix none -f '{p}' |
+      sed -E 's/ \((proc-macro|\*)\)//g' | { grep -v -E '^\[|^$| \(/' || true; } | awk -v m="$member" '{print m "\t" $1 "@" substr($2, 2)}'
+  done | sort -u >"$work/trees.tsv"
+  jq -n --arg gate "$gate" --arg licences "$licences" --arg link "$LINK" --arg members "$members" --slurpfile about "$work/about.json" --slurpfile deny "$work/deny.json" \
+    --rawfile trees "$work/trees.tsv" "$LIB"'
+    def key: "\(.name)@\(.version)";
+    $about[0] as $about
+    | ($about.crates | map(.package | select(.source) | {key: key, value: .}) | from_entries) as $crates
+    | (reduce ($about.licenses | to_entries[]) as $l ({};
+        reduce ($l.value.used_by[] | select(.crate.source)) as $u (.; .[$u.crate | key] += [{i: $l.key, id: $l.value.id}]))) as $texts
+    | ([$deny[] | select(.type == "diagnostic" and .fields.severity == "error") | .fields.graphs[]?.Krate | key] | unique) as $rejected
+    # A licence failure that names no crate (a broken deny.toml, say) fails every member.
+    | (if $licences != "ok" and $rejected == [] then "cargo-deny FAIL" else $gate end) as $gate
+    | ($trees | split("\n") | map(select(length > 0) | split("\t"))) as $pairs
+    | def status: . as $k | if $crates[$k] == null then "missing" elif $texts[$k] == null then "no text"
+        elif any($rejected[]; . == $k) then "not allowed" else "ok" end;
+      {sum: [$members | split("\n")[] as $m | summary("Rust: \($m)"; [$pairs[] | select(.[0] == $m) | .[1] | status]; $gate)],
+       rows: [$pairs | group_by(.[1])[] | .[0][1] as $k | ($k | split("@")) as [$name, $version] | $crates[$k] as $c
+        | ($texts[$k] // [] | sort_by(.i)) as $t
+        | "| Rust | \($name) | \($version) | \($c.license // "none") → \($t | map(.id) | unique | join(" AND ")) | "
+          + (if $t == [] then "none" else "[text](\($link)#rust-\($name)-\($version))" + ($t[1:] | map(" [+](\($link)#rust-text-\(.i))") | join("")) end)
+          + " | " + (if ($c.source // "") | startswith("registry+") then "[crates.io](https://crates.io/crates/\($name)/\($version))"
+                     else "[git](\($c.source // "" | sub("^git\\+"; "") | sub("[?#].*"; "")))" end)
+          + " | \(map(.[0]) | join(", ")) | \($k | status) |"]}' >"$work/rust.json"
+  printf '## Rust crates\n\n| Ecosystem | Crate | Version | Licence (declared → taken) | Text | Upstream | Used by | Status |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n' |
+    emit "$work/rust.json" "$work/out/1-rust" rust
+}
+
+npm_source() { # $1: a folder with .licensee.json, package.json and package-lock.json
+  local w="$work/npm/$1" gate="licensee ok"
+  mkdir -p "$w"
+  cp "$1/package.json" "$1/package-lock.json" "$1/.licensee.json" "$w/"
+  (cd "$w" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund --loglevel=error --os="$NPM_OS" --cpu="$NPM_CPU") >&2
+  (cd "$w" && npx --yes "licensee@$LICENSEE" --production --ndjson) >"$w/licensee.ndjson" || gate="licensee FAIL"
+  (cd "$w" && npx --yes "license-checker-rseidelsohn@$LICENSE_CHECKER" --start . --production --excludePrivatePackages \
+    --json --customPath "$work/format.json" --relativeLicensePath --out checker.json) >&2
+  # Gap: license-checker names a package's NOTICE file but does not read it.
+  jq -r 'to_entries[] | select((.value.noticeFile // "") != "") | "\(.key)\t\(.value.noticeFile)"' "$w/checker.json" |
+    while IFS=$'\t' read -r key file; do jq -Rs --arg k "$key" '{($k): .}' "$w/$file"; done | jq -s 'add // {}' >"$w/notice.json"
+  echo "$gate" >"$w/gate"
+}
+
+npm_all() { # every package folder with a .licensee.json
+  local dirs dir n=0
+  dirs=$(git ls-files --cached --others --exclude-standard -- '.licensee.json' '**/.licensee.json' | while read -r f; do dirname "$f"; done | sort -u)
+  [ -n "$dirs" ] || return 0
+  echo '{"name": "", "version": "", "licenses": "", "licenseText": "", "licenseFile": "", "noticeFile": "", "publisher": ""}' >"$work/format.json"
+  for dir in $dirs; do npm_source "$dir"; done
+  for dir in $dirs; do cat "$work/npm/$dir/checker.json"; done | jq -s 'add' >"$work/npm.json"
+  for dir in $dirs; do cat "$work/npm/$dir/notice.json"; done | jq -s 'add' >"$work/npm-notice.json"
+  # Gap: a package that ships no licence file gets the standard text of the licence it declares.
+  jq -r "$LIB"'.[] | select(own | not) | .licenses | ids[]' "$work/npm.json" | sort -u | while read -r id; do
+    curl -fsSL --proto '=https' -o "$work/spdx/$id.txt" "https://raw.githubusercontent.com/spdx/license-list-data/$SPDX_LIST/text/$id.txt" ||
+      rm -f "$work/spdx/$id.txt"
+  done
+  json "$work"/spdx/*.txt >"$work/spdx.json"
+  # Each package's text: its own licence file (and NOTICE), or the standard text; null if neither.
+  jq --slurpfile notice "$work/npm-notice.json" --slurpfile spdx "$work/spdx.json" "$LIB"'
+    with_entries(.value |= (. as $p | own as $own | . + {own: $own, text: (if $own
+      then .licenseText + ($notice[0]["\($p.name)@\($p.version)"] // "" | if . == "" then "" else "\n\nNOTICE:\n\n" + . end)
+      else [$p.licenses | ids[] | $spdx[0][.] // empty] | if . == [] then null else join("\n\n") end end)}))' \
+    "$work/npm.json" >"$work/npm-texts.json"
+  jq -r --arg list "$SPDX_LIST" "$LIB"'
+    "## npm packages\n\nThe production dependencies of each shipped npm package, with the licence files they ship, from\nlicense-checker-rseidelsohn. A package that ships none gets the standard text of the licence it declares\n(SPDX licence list \($list)).",
+    (to_entries | map(select(.value.text)) | group_by(.value.text) | sort_by(.[0].key)[]
+      | "\n" + (map("<a id=\"npm-\(.value.name)-\(.value.version)\"></a>") | join("\n")) + "\n\n### \(.[0].value.name) \(.[0].value.version)"
+        + (if length > 1 then " and \(length - 1) more" else "" end) + "\n\n"
+        + (if .[0].value.own then "" else "These packages ship no licence file; this is the standard text of the licence they declare.\n\n" end)
+        + "Licence: \(map(.value.licenses | tostring) | unique | join(", ")). Packages: \(map("\(.value.name) \(.value.version)"
+          + (if .value.own or (.value.publisher // "") == "" then "" else " (\(.value.publisher))" end)) | join(", ")).\n\n"
+        + (.[0].value.text | fence))' "$work/npm-texts.json" | wrap npm >"$work/out/2-npm.md"
+  for dir in $dirs; do
+    n=$((n + 1))
+    jq -n --arg name "npm: $dir" --arg gate "$(cat "$work/npm/$dir/gate")" --arg link "$LINK" --arg os "$NPM_OS" --arg cpu "$NPM_CPU" \
+      --slurpfile lock "$dir/package-lock.json" --slurpfile texts "$work/npm-texts.json" --slurpfile approved "$work/npm/$dir/licensee.ndjson" "$LIB"'
+      def fits($v): . == null or index($v) != null or (all(.[]; startswith("!")) and index("!" + $v) == null);
+      # Expected: the lockfile entries an install without dev dependencies gets on this platform.
+      ([$lock[0].packages | to_entries[] | select((.key | contains("node_modules/")) and (.value.dev | not) and (.value.link | not)
+        and (.value.os | fits($os)) and (.value.cpu | fits($cpu))) | "\(.value.name // (.key | sub(".*node_modules/"; "")))@\(.value.version)"] | unique) as $want
+      | ($approved | map({key: "\(.name)@\(.version)", value: .approved}) | from_entries) as $ok
+      | def status: $texts[0][.] as $p | if $p == null then "missing" elif $p.text == null then "no text"
+          elif $ok[.] != true then "not allowed" else "ok" end;
+        {sum: [summary($name; $want | map(status); $gate)],
+         rows: [$want[] | . as $k | $texts[0][$k] as $p | ($k | [sub("@[^@]*$"; ""), sub(".*@"; "")]) as [$n, $v]
+          | "| npm | \($n) | \($v) | \($p.licenses // "none" | tostring) | "
+            + (if $p.text then "[\(if $p.own then ($p.licenseFile | split("/") | last) else "standard text" end)](\($link)#npm-\($n)-\($v))" else "none" end)
+            + " | [npm](https://www.npmjs.com/package/\($n)/v/\($v)) | \($k | status) |"]}' >"$work/npm-$n.json"
+    printf '## npm: %s\n\n| Ecosystem | Package | Version | Licence | Text | Upstream | Status |\n| --- | --- | --- | --- | --- | --- | --- |\n' "$dir" |
+      emit "$work/npm-$n.json" "$work/out/2-npm-$n" "npm-$n"
+  done
+}
+
+files() { # every file in the repository, against REUSE.toml and LICENSES/
+  local gate="reuse lint ok"
+  uvx --quiet --from "reuse[charset-normalizer]==$REUSE" reuse lint --json >"$work/reuse.json" || gate="reuse lint FAIL"
+  # Expected: git's files, without those the REUSE specification exempts (licence files, LICENSES/,
+  # REUSE.toml, .license and SPDX files, empty files, symbolic links).
+  git ls-files -z --cached --others --exclude-standard |
+    while IFS= read -r -d '' f; do if [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ]; then echo "$f"; fi; done |
+    grep -v -E '(^|/)(LICEN[CS]E([-.][^/]*)?|COPYING([-.][^/]*)?|REUSE\.toml|[^/]*\.license|[^/]*\.spdx(\.(rdf|json|xml|ya?ml))?)$|(^|/)LICENSES/' |
+    sort -u | jq -R . | jq -s . >"$work/files.json"
+  json LICENSES/*.txt >"$work/licences.json"
+  jq -n --arg gate "$gate" --arg link "$LINK" --arg holder "$(sed -n 's/^SPDX-PackageSupplier *= *"\(.*\)"/\1/p' REUSE.toml)" \
+    --slurpfile reuse "$work/reuse.json" --slurpfile want "$work/files.json" --slurpfile texts "$work/licences.json" "$LIB"'
+    ($reuse[0].files | map({key: .path, value: {c: ([.copyrights[].value | sub("^SPDX-FileCopyrightText: "; "")] | sort),
+      e: ([.spdx_expressions[] | select(.is_valid) | .value] | sort), bad: any(.spdx_expressions[]; .is_valid | not)}}) | from_entries) as $info
+    | ($reuse[0].non_compliant | .bad_licenses + .deprecated_licenses) as $bad
+    | ($texts[0] | keys) as $have
+    | def status: $info[.] as $f | if $f == null or $f.c == [] or ($f.e == [] and ($f.bad | not)) then "missing"
+        elif ([$f.e[] | ids[]] - $have) != [] then "no text"
+        elif $f.bad or ([$f.e[] | ids[]] - ($have - $bad)) != [] then "not allowed" else "ok" end;
+      ($want[0] | map(select($info[.].c != [$holder]))) as $theirs
+    | ($want[0] | map(status)) as $statuses
+    | {sum: [summary("Files (REUSE)"; $statuses; $gate)],
+       # The committed row: the same verdict, without the counts that change with every file.
+       csum: [summary("Files (REUSE)"; $statuses; $gate) | if endswith("| ok |") then "| Files (REUSE) | every file | all | 0 | 0 | 0 | \($gate) | ok |" else . end],
+       rows: [$want[0][] | . as $p | ($info[$p] // {c: [], e: []}) as $f
+        | ($p | status) as $s | "| file | [\($p)](../../\($p)) | — | \($f.e | join(" AND ") | if . == "" then "none" else . end) | "
+          + (if $s == "missing" then "none" elif any($theirs[]; . == $p) then "[text](\($link)#file-\($p))"
+             else ([$f.e[] | ids[]] | unique | map("[\(.)](../../LICENSES/\(.).txt)") | join(" ")) end) + " | \($f.c | join("; ")) | \($s) |"],
+       notices: ([$theirs[] | select($info[.])] | group_by($info[.] | [.e, .c]) | map($info[.[0]] as $f
+        | (map("<a id=\"file-\(.)\"></a>") | join("\n")) + "\n\n### \($f.e | join(" AND ")): \($f.c | join("; "))\n\nFiles: \(map("`\(.)`") | join(", ")).\n\nLicence: "
+          + ([$f.e[] | ids[]] | unique | map("[\(.)](#licence-\(.))") | join(", ")) + ".")
+        + ([$theirs[] | $info[.].e[]? | ids[]] | unique | map(select($texts[0][.]) | "<a id=\"licence-\(.)\"></a>\n\n### Licence text: \(.)\n\n\($texts[0][.] | fence)\n")))}' >"$work/files-out.json"
+  { printf '## Vendored files and assets\n\nThe files in this repository that are not its own work, from `REUSE.toml` (checked by reuse lint).\nTheir licence texts, from `LICENSES/`, follow.\n'
+    jq -r '.notices[] | "\n" + .' "$work/files-out.json"; } | wrap files >"$work/out/3-files.md"
+  printf '## Files (REUSE)\n\nOne row per file `git ls-files` lists, the REUSE exemptions aside. A vendored file links to its notice,\nthe repository'"'"'s own work to its licence texts in `LICENSES/`.\n\n| Ecosystem | File | Version | Licence | Text | Copyright | Status |\n| --- | --- | --- | --- | --- | --- | --- |\n' |
+    emit "$work/files-out.json" "$work/out/3-files" files
+  jq -r '.csum[]' "$work/files-out.json" >"$work/out/3-files.csum"
+}
+
+if [ -f Cargo.toml ] && [ -f about.toml ]; then
+  if [ "$keep" = rust ]; then
+    block "$NOTICES" rust >"$work/out/1-rust.md"
+    block "$COVERAGE" rust >"$work/out/1-rust.rows"
+    { grep '^| Rust: ' "$COVERAGE" || true; } >"$work/out/1-rust.sum"
+  else
+    rust
+  fi
+fi
+npm_all
+[ -f REUSE.toml ] && files
+
+own=$(for f in LICENSE*; do if [ -f "$f" ]; then printf '%s, ' "$f"; fi; done | sed 's/, $//')
+{
+  echo '# Third-party notices'
+  echo
+  echo "$(sed -n 's/^SPDX-PackageName *= *"\(.*\)"/\1/p' REUSE.toml 2>/dev/null) is licensed under its own licence files ($own). It includes the"
+  echo 'third-party software and files below, each under its own licence, whose texts follow. Written by'
+  echo '`scripts/release/licenses` from cargo-about, license-checker-rseidelsohn and reuse; do not edit by hand.'
+  echo "What each package is, where it ships and how it was checked: [the coverage report]($COVERAGE)."
+  for f in "$work"/out/*.md; do echo; cat "$f"; done
+} >"$NOTICES"
+fail=0
+grep -q -F '**FAIL**' "$work"/out/*.sum && fail=1
+# A report: $1 committed (per-package tables; the files as a verdict) or run (every row).
+report() {
+  echo '# Licence coverage'
+  echo
+  echo 'Written by `scripts/release/licenses` every time it runs, from the tools'"'"' own output. Each source'"'"'s'
+  echo 'expected count comes from its lockfile or from git, not from the tool that writes the notices, so a'
+  echo 'package the notices leave out shows up as missing. Missing, without a licence text and not allowed must'
+  echo 'all be 0.'
+  if [ "$1" = committed ]; then
+    echo
+    echo 'This committed copy lists every shipped package. For the files it keeps the verdict only, so adding or'
+    echo 'removing a file never makes it stale: each run writes its full report, with the counts and a row for'
+    echo 'every file, to `target/licenses/COVERAGE.md`, and CI keeps that report as the `licence-coverage` artifact.'
+  fi
+  echo
+  echo '| Source | Expected | Covered | Missing | Without a licence text | Not allowed | Gate | Result |'
+  echo '| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |'
+  for f in "$work"/out/*.sum; do
+    if [ "$1" = committed ] && [ -f "${f%.sum}.csum" ]; then cat "${f%.sum}.csum"; else cat "$f"; fi
+  done
+  echo
+  if [ "$fail" = 0 ]; then echo '**PASS**: every package and file is in the notices with a licence text, and every licence is allowed.'
+  else echo '**FAIL**: see the rows marked FAIL above and the entries whose status is not ok below.'; fi
+  echo
+  echo 'Expected: Rust from `cargo tree` (normal and build dependencies for the targets in `about.toml`); npm from'
+  echo "\`package-lock.json\` (the entries an install without dev dependencies gets on $NPM_OS/$NPM_CPU); files from"
+  echo '`git ls-files` (without the files the REUSE specification exempts). Not allowed: cargo-deny (`deny.toml`) and'
+  echo 'licensee (each `.licensee.json`); a file'"'"'s licence is the one its `REUSE.toml` annotation names, so there'
+  echo 'it counts licences that are not valid or are deprecated SPDX ids.'
+  for f in "$work"/out/*.rows; do
+    if [ "$1" = committed ] && [ -f "${f%.rows}.csum" ]; then continue; fi
+    echo; cat "$f"
+  done
+}
+mkdir -p "$(dirname "$COVERAGE")" "$(dirname "$RUN_REPORT")"
+report committed >"$COVERAGE"
+report run >"$RUN_REPORT"
+sed -n '/^| Source /,/^\*\*/p' "$RUN_REPORT"
+echo "Full report, with every file: $RUN_REPORT"
+
+if [ "$mode" = check ] && [ -n "$(git status --porcelain -- "$NOTICES" "$COVERAGE")" ]; then
+  git --no-pager diff --stat -- "$NOTICES" "$COVERAGE"
+  echo "licenses: $NOTICES or $COVERAGE was out of date; run scripts/release/licenses generate and commit both" >&2
+  fail=1
+fi
+[ "$fail" = 0 ] && echo "licenses: ok" || echo "licenses: FAIL"
+exit "$fail"

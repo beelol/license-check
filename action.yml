@@ -1,0 +1,54 @@
+# The licence check as one CI step: installs the pinned tools the repository needs, runs
+# license-check, puts the run's coverage report in the job summary and keeps it as the
+# `licence-coverage` artifact. The caller checks out the repository and sets up Rust (for a Cargo
+# workspace) and Node (for npm packages) first.
+name: license-check
+description: Third-party notices and licence coverage from cargo-deny, cargo-about, licensee, license-checker-rseidelsohn and reuse.
+inputs:
+  mode:
+    description: check (the default) or generate
+    required: false
+    default: check
+  keep:
+    description: "rust: keep the committed Rust sections (CI without access to a private git dependency)"
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Install the licence tools (pinned)
+      shell: bash
+      env:
+        KEEP: ${{ inputs.keep }}
+      run: '"$GITHUB_ACTION_PATH/license-check" install ${KEEP:+--keep "$KEEP"}'
+    - name: Notices and coverage are current; every shipped package and file has an allowed licence and its text
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        KEEP: ${{ inputs.keep }}
+        CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      run: '"$GITHUB_ACTION_PATH/license-check" "$MODE" ${KEEP:+--keep "$KEEP"}'
+    - name: Coverage report in the run summary
+      if: always()
+      shell: bash
+      # The full report, or, past the summary's 1 MiB limit, its counts with the table of every
+      # file left to the artifact below.
+      run: |
+        r=target/licenses/COVERAGE.md
+        if [ ! -f "$r" ]; then exit 0; fi
+        if [ "$(wc -c <"$r")" -le 1000000 ]; then cat "$r" >> "$GITHUB_STEP_SUMMARY"
+        else { sed -n '1,/^\*\*\(PASS\|FAIL\)\*\*/p' "$r"; echo; echo 'The table of every package and file is in the licence-coverage artifact.'; } >> "$GITHUB_STEP_SUMMARY"; fi
+    - name: Keep the coverage report
+      if: always()
+      # The run summary above always has the counts; an upload can fail when the account's
+      # artifact storage is full, which says nothing about the licences.
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: licence-coverage
+        retention-days: 30
+        if-no-files-found: ignore
+        path: |
+          target/licenses/COVERAGE.md
+          docs/licenses/COVERAGE.md
+          THIRD_PARTY_NOTICES.md

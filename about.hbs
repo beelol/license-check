@@ -1,0 +1,20 @@
+## Rust crates
+
+The repository's own crates are built from these crates (`Cargo.lock`, for the targets in
+`about.toml`, or every target when it names none); the coverage report says which of its crates
+uses each one. A crate offered under several licences is taken under the first one `about.toml`
+accepts. Written by cargo-about from each crate's own licence files.
+{{#each licenses}}
+
+<a id="rust-text-{{@index}}"></a>
+
+### {{name}}
+
+Used by:
+
+{{#each used_by}}{{#if crate.source}}- <a id="rust-{{crate.name}}-{{crate.version}}"></a>{{crate.name}} {{crate.version}}
+{{/if}}{{/each}}
+~~~~text
+{{{text}}}
+~~~~
+{{/each}}

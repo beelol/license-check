@@ -1,0 +1,11 @@
+version = 1
+SPDX-PackageName = "license-check"
+SPDX-PackageSupplier = "STATION 42 INTERACTIVE LLC"
+
+# The licence and copyright of every file in the repository, checked by `reuse lint` (the
+# repository runs its own check). "override" also covers THIRD_PARTY_NOTICES.md.
+[[annotations]]
+path = "**"
+precedence = "override"
+SPDX-FileCopyrightText = "STATION 42 INTERACTIVE LLC"
+SPDX-License-Identifier = "MIT OR Apache-2.0"
