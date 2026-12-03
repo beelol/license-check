@@ -1,7 +1,7 @@
 # cargo-deny: licences, bans, advisories and sources for the Rust workspace, run by license-check.
-# A crate whose licence is outside `allow` (copyleft, unknown or missing) fails; adding a licence
-# here, or an exception scoped to one crate, is the owner's decision, and the entry is the record
-# of it. license-check builds the notices and the expected counts for the same features.
+# A crate whose licence is outside `allow` (copyleft, unknown or missing) fails; add a licence
+# here, or an exception scoped to one crate, only after reviewing its terms. license-check builds
+# the notices and the expected counts for the same features.
 [graph]
 all-features = false
 

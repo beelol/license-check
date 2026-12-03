@@ -1,9 +1,9 @@
 # license-check
 
-One licence check for beelol's repositories. It runs standard tools, joins what they write into
-`THIRD_PARTY_NOTICES.md` and a coverage report, `docs/licenses/COVERAGE.md`, and fails when a
-shipped package or file is missing from the notices, has no licence text or has a licence the
-repository does not allow.
+One licence check for a repository's Rust crates, npm packages and files. It runs standard tools,
+joins what they write into `THIRD_PARTY_NOTICES.md` and a coverage report,
+`docs/licenses/COVERAGE.md`, and fails when a shipped package or file is missing from the notices,
+has no licence text or has a licence the repository does not allow.
 
 | Source | Tools (pinned in `license-check`) | The repository's own config |
 | --- | --- | --- |
@@ -18,10 +18,13 @@ repository's config (`templates/`). A repository using it keeps only its config,
 
 ## Using it in a repository
 
+It needs `bash`, `git` and `jq`; `cargo` for Rust crates; Node with `npm`, and `curl`, for npm
+packages; and `uv`, or `pipx` to install it, for the check of the files.
+
 1. Copy `templates/licenses` to `scripts/release/licenses`, and the templates the repository needs
    to its root: `deny.toml` and `about.toml` for a Cargo workspace, `REUSE.toml.example` as
    `REUSE.toml` (with the licence texts in `LICENSES/`), and `.licensee.json.example` as
-   `.licensee.json` in each npm package folder that ships.
+   `.licensee.json` in each npm package folder that ships. Add `/target/` to `.gitignore`.
 2. Add the step to a CI job, pinned to a commit of this repository, with the tag as a comment:
 
    ```yaml
@@ -30,14 +33,14 @@ repository's config (`templates/`). A repository using it keeps only its config,
      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (Cargo workspaces)
        with:
          toolchain: stable
-     - uses: beelol/license-check@<commit> # v1.0.0
+     - uses: beelol/license-check@8a868f0d36b984651ab06de949770aa3d1091a33 # v1.0.0
    ```
 
    Inputs: `mode` (`check`, the default, or `generate`) and `keep` (`rust` keeps the committed Rust
    sections, for CI that cannot fetch a private git dependency). Set up Node first when the
    repository has npm packages.
 3. Run `scripts/release/licenses install` once (cargo-deny and cargo-about at their pinned
-   versions, and uv when it is missing; the npm tools run through `npx`), then
+   versions, and uv through pipx when it is missing; the npm tools run through `npx`), then
    `scripts/release/licenses generate`, and commit what it writes. After a dependency change,
    run it again; `scripts/release/licenses check` (what CI runs) fails until the files are current.
 
