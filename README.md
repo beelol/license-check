@@ -38,7 +38,9 @@ packages; and `uv`, or `pipx` to install it, for the check of the files.
 
    Inputs: `mode` (`check`, the default, or `generate`) and `keep` (`rust` keeps the committed Rust
    sections, for CI that cannot fetch a private git dependency). Set up Node first when the
-   repository has npm packages.
+   repository has npm packages. The step caches the pinned tools, and the crates, advisory database
+   and npm packages by lockfile, so only a run after a version change builds cargo-deny and
+   cargo-about.
 3. Run `scripts/release/licenses install` once (cargo-deny and cargo-about at their pinned
    versions, and uv through pipx when it is missing; the npm tools run through `npx`), then
    `scripts/release/licenses generate`, and commit what it writes. After a dependency change,
